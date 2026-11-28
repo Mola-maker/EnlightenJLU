@@ -348,6 +348,7 @@ class ThermalController:
             "kp": round(self.kp, 2),
             "ki": round(self.ki, 3),
             "kd": round(self.kd, 3),
+            "engineering_override": self.engineering_override,
             "gains_derived": not self.engineering_override,
             "ignored_fields": list(self.ignored_fields),
             "tuning": (None if self.tuning is None

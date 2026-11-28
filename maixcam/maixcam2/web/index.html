@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f3f5f8">
   <title>JLU · MaixCAM2 灯牌与温控</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261117a">
+  <link rel="stylesheet" href="/static/style.css?v=20261124a">
 </head>
 <body>
   <div class="app">
@@ -18,6 +18,7 @@
         <button class="mode" type="button" data-view="pid"><span>03</span>PID 锚点</button>
         <button class="mode" type="button" data-view="kws"><span>04</span>关键词识别</button>
         <button class="mode" type="button" data-view="net"><span>05</span>网络</button>
+        <button class="mode" type="button" data-view="templog"><span>06</span>温度日志</button>
       </nav>
       <div class="rail-bottom">
         <div class="rail-state"><i class="dot" id="railDot"></i><span id="railLink">连接中</span></div>
@@ -239,6 +240,62 @@
             <button class="primary-button" id="applyWifi" type="button">保存并重连</button>
           </div>
         </article>
+
+        <article class="card log-card view-card" id="tempLogCard" data-view="templog">
+          <div class="card-heading">
+            <div>
+              <h2>温度日志</h2>
+              <p class="card-sub"><span id="logRecordState">记录中</span> · 板载 thermal.log · 每 2 秒采样 · 电脑离线继续记录</p>
+            </div>
+            <div class="card-tools">
+              <select id="logLimit" aria-label="日志范围">
+                <option value="10">最近 10 分钟</option>
+                <option value="30">最近 30 分钟</option>
+                <option value="60">最近 1 小时</option>
+                <option value="120">最近 2 小时</option>
+                <option value="480" selected>最近 8 小时</option>
+              </select>
+              <button class="mini-button" id="logRecordToggle" type="button">停止记录</button>
+              <button class="mini-button" id="logPause" type="button">暂停刷新</button>
+              <button class="mini-button" id="logRefresh" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div class="heat-stats">
+            <div><span>当前结温</span><strong id="logTempNow">—</strong><small>°C</small></div>
+            <div><span>记录条数</span><strong id="logCount">—</strong><small>条</small></div>
+            <div><span>覆盖时长</span><strong id="logSpan">—</strong><small></small></div>
+          </div>
+
+          <div class="chart-shell">
+            <div class="legend">
+              <span><i class="legend-temp"></i>结温</span>
+              <span><i class="legend-duty"></i>HEAT duty</span>
+              <span><i class="legend-band"></i>目标带</span>
+              <span class="chart-window" id="logRangeLabel">最近 8 小时</span>
+            </div>
+            <canvas id="tempLogCanvas" role="img" aria-label="板载温度日志波形"></canvas>
+          </div>
+
+          <div class="log-table-wrap">
+            <table class="log-table">
+              <thead>
+                <tr>
+                  <th>时间</th><th>结温</th><th>目标</th><th>HEAT</th>
+                  <th>状态</th><th>链路</th><th>故障</th>
+                </tr>
+              </thead>
+              <tbody id="logTableBody">
+                <tr><td colspan="7" class="log-empty">等待板载日志数据…</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card-foot">
+            <span id="logMeta">等待板载日志…</span>
+            <span id="logPath">/root/JLU_LEDLAB/logs/thermal.log</span>
+          </div>
+        </article>
       </section>
 
       <footer class="footer">
@@ -249,6 +306,6 @@
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261117a"></script>
+  <script src="/static/app.js?v=20261124a"></script>
 </body>
 </html>

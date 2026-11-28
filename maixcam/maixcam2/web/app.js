@@ -23,6 +23,7 @@
     pid: { eyebrow: "PID · ANCHOR / MARGIN", title: "PID 锚点" },
     kws: { eyebrow: "KWS · KEYWORD RECOGNITION", title: "关键词识别" },
     net: { eyebrow: "WIFI · CREDENTIALS", title: "网络" },
+    templog: { eyebrow: "MAIXCAM · BOARD-LOCAL THERMAL LOG", title: "温度日志" },
   };
   let currentView = "lamp";
   const state = {
@@ -53,6 +54,15 @@
   let pidDirty = false;
   let stateTimer = null;
   let historyTimer = null;
+  let thermalLogRecords = [];
+  let thermalLogTableRecords = [];
+  let thermalLogMeta = null;
+  let thermalLogPaused = false;
+  let thermalLogRecording = true;
+  let thermalLogLoading = false;
+  let thermalLogPending = false;
+  let thermalLogLastFetch = 0;
+  let thermalLogTimer = null;
 
   function clamp(value, low, high) {
     return Math.max(low, Math.min(high, value));
@@ -78,6 +88,7 @@
       button.classList.toggle("is-active", button.dataset.view === name);
     });
     if (name === "net") loadWifi();
+    if (name === "templog") loadThermalLog(true);
     document.querySelectorAll(".view-card[data-view]").forEach((card) => {
       card.classList.toggle("is-active", card.dataset.view === name);
     });
@@ -87,6 +98,7 @@
     requestAnimationFrame(() => {
       drawLampChart();
       drawHeatChart();
+      drawThermalLogChart();
     });
   }
 
@@ -503,6 +515,262 @@
     ctx.textAlign = "start";
   }
 
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[ch]));
+  }
+
+  function formatLogClock(epochSeconds) {
+    if (!epochSeconds) return "—";
+    return new Date(epochSeconds * 1000).toLocaleTimeString("zh-CN", {
+      hour12: false, hour: "2-digit", minute: "2-digit",
+    });
+  }
+
+  function formatLogSpan(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return "—";
+    if (seconds < 60) return `${Math.round(seconds)} 秒`;
+    if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟`;
+    return `${(seconds / 3600).toFixed(1)} 小时`;
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "—";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function drawThermalLogChart() {
+    const canvas = $("#tempLogCanvas");
+    const size = resizeCanvas(canvas);
+    if (!size) return;
+    const { ctx, width, height } = size;
+    const left = 37, right = 35, top = 9, bottom = 19;
+    const plotW = width - left - right;
+    const plotH = height - top - bottom;
+    ctx.clearRect(0, 0, width, height);
+    const line = themeColor("--line");
+    const muted = themeColor("--muted");
+    const accent = themeColor("--accent");
+    const gold = themeColor("--gold");
+    const green = themeColor("--green");
+
+    const records = thermalLogRecords.filter(
+      (r) => r.temp_c != null && Number.isFinite(Number(r.epoch)));
+    ctx.font = "9px 'Segoe UI', 'PingFang SC', sans-serif";
+    ctx.textBaseline = "middle";
+    if (records.length < 2) {
+      ctx.fillStyle = muted;
+      ctx.textAlign = "center";
+      ctx.fillText("等待板载温度日志…", left + plotW / 2, top + plotH / 2);
+      ctx.textAlign = "start";
+      return;
+    }
+
+    const first = records[0];
+    const last = records[records.length - 1];
+    const startT = Number(first.epoch);
+    const endT = Number(last.epoch);
+    const span = Math.max(1, endT - startT);
+    const setpoint = Number(last.setpoint_c ?? state.thermal.setpoint_c);
+    const margin = Number(state.thermal.margin_c ?? 3);
+    const upper = setpoint + margin;
+    const lower = setpoint - margin;
+    let minT = lower - 2;
+    let maxT = upper + 2;
+    for (const r of records) {
+      minT = Math.min(minT, Number(r.temp_c));
+      maxT = Math.max(maxT, Number(r.temp_c));
+    }
+    if (maxT - minT < 4) maxT = minT + 4;
+    const x = (epoch) => left + (Number(epoch) - startT) / span * plotW;
+    const yT = (temp) => top + (maxT - temp) / (maxT - minT) * plotH;
+    const yD = (duty) => top + (1 - clamp(Number(duty) / 1000, 0, 1)) * plotH;
+
+    for (let i = 0; i <= 4; i += 1) {
+      const y = top + i * plotH / 4;
+      ctx.fillStyle = line;
+      ctx.globalAlpha = 0.6;
+      ctx.fillRect(left, y, plotW, 1);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = muted;
+      ctx.textAlign = "right";
+      ctx.fillText(`${(maxT - i * (maxT - minT) / 4).toFixed(0)}°`, left - 4, y);
+      ctx.textAlign = "left";
+      ctx.fillText(`${100 - i * 25}%`, left + plotW + 4, y);
+    }
+    ctx.textAlign = "start";
+
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = 0.08;
+    ctx.fillRect(left, yT(upper), plotW,
+                 Math.max(1, yT(lower) - yT(upper)));
+    ctx.globalAlpha = 1;
+
+    ctx.strokeStyle = green;
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1;
+    for (const target of [upper, lower]) {
+      ctx.beginPath();
+      ctx.moveTo(left, yT(target));
+      ctx.lineTo(left + plotW, yT(target));
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = gold;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    records.forEach((r, i) => {
+      const px = x(r.epoch);
+      const py = yD(r.duty);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    records.forEach((r, i) => {
+      const px = x(r.epoch);
+      const py = yT(Number(r.temp_c));
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = muted;
+    ctx.textAlign = "left";
+    ctx.fillText(formatLogClock(startT), left, height - 5);
+    ctx.textAlign = "center";
+    ctx.fillText(formatLogClock(startT + span / 2),
+                 left + plotW / 2, height - 5);
+    ctx.textAlign = "right";
+    ctx.fillText(formatLogClock(endT), width - 2, height - 5);
+    ctx.textAlign = "start";
+  }
+
+  function updateThermalLogRecordingUI() {
+    const button = $("#logRecordToggle");
+    const label = $("#logRecordState");
+    if (button) button.textContent = thermalLogRecording ? "停止记录" : "开始记录";
+    if (label) {
+      label.textContent = thermalLogRecording ? "记录中" : "已停止";
+      label.className = thermalLogRecording ? "recording" : "stopped";
+    }
+  }
+
+  function renderThermalLogTable() {
+    const body = $("#logTableBody");
+    const rows = thermalLogTableRecords.slice(-160).reverse();
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="7" class="log-empty">等待板载日志数据…</td></tr>';
+      return;
+    }
+    body.innerHTML = rows.map((r) => {
+      const temp = r.temp_c != null && Number.isFinite(Number(r.temp_c))
+        ? Number(r.temp_c).toFixed(2) : "—";
+      const target = r.setpoint_c != null && Number.isFinite(Number(r.setpoint_c))
+        ? Number(r.setpoint_c).toFixed(1) : "—";
+      const duty = r.duty != null && Number.isFinite(Number(r.duty))
+        ? String(Math.round(Number(r.duty))) : "—";
+      const stateLabel = r.overtemp ? "过温" : (r.enabled ? "加热" : "关闭");
+      const stateClass = r.overtemp ? "is-warn" : (r.enabled ? "is-on" : "");
+      const link = r.link == null ? "—" : (LINK_LABELS[r.link] || r.link);
+      const fault = r.faults != null && Number.isFinite(Number(r.faults))
+        ? `0x${Number(r.faults).toString(16).padStart(4, "0")}` : "—";
+      const time = r.epoch ? formatTime(r.epoch) : (r.timestamp || "—");
+      return `<tr>
+        <td>${escapeHtml(time)}</td>
+        <td>${temp} °C</td>
+        <td>${target} °C</td>
+        <td>${duty} ‰</td>
+        <td class="${stateClass}">${stateLabel}</td>
+        <td>${escapeHtml(link)}</td>
+        <td>${fault}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderThermalLog(meta) {
+    const records = thermalLogRecords;
+    const latest = records[records.length - 1];
+    const rawCount = meta && Number.isFinite(Number(meta.raw_count))
+      ? Number(meta.raw_count) : records.length;
+    $("#logTempNow").textContent = latest && latest.temp_c != null
+      ? Number(latest.temp_c).toFixed(2) : "—";
+    $("#logCount").textContent = String(rawCount);
+    const first = records[0];
+    const span = first && latest && first.epoch && latest.epoch
+      ? Number(latest.epoch) - Number(first.epoch) : 0;
+    $("#logSpan").textContent = formatLogSpan(span);
+    const selected = $("#logLimit").selectedOptions[0];
+    $("#logRangeLabel").textContent = selected ? selected.textContent : "—";
+    if (!meta || !meta.exists) {
+      $("#logMeta").textContent = "板载日志文件尚未生成";
+      $("#logPath").textContent = meta && meta.path
+        ? meta.path : "/root/JLU_LEDLAB/logs/thermal.log";
+    } else {
+      const updated = latest && latest.epoch
+        ? ` · 更新 ${formatTime(latest.epoch)}` : "";
+      $("#logMeta").textContent =
+        `${formatBytes(meta.size)} · ${rawCount} 条 / 图中 ${records.length} 点` +
+        ` · ${meta.rotated ? "含轮转文件" : "当前文件"}${updated}`;
+      $("#logPath").textContent = meta.path || "/root/JLU_LEDLAB/logs/thermal.log";
+    }
+    if (meta && meta.logging) {
+      thermalLogRecording = Boolean(meta.logging.enabled);
+      updateThermalLogRecordingUI();
+    }
+    renderThermalLogTable();
+  }
+
+  async function loadThermalLog(force = false) {
+    if (!force && (currentView !== "templog" || thermalLogPaused)) return;
+    if (thermalLogLoading) {
+      if (force) thermalLogPending = true;
+      return;
+    }
+    const minutes = Number($("#logLimit").value) || 30;
+    const intervalMs = minutes >= 480 ? 30000
+      : minutes >= 120 ? 15000 : minutes >= 60 ? 10000 : 5000;
+    if (!force && Date.now() - thermalLogLastFetch < intervalMs) return;
+    const points = minutes >= 480 ? 1400 : minutes >= 120 ? 1000 : 700;
+    if (force) {
+      thermalLogRecords = [];
+      thermalLogTableRecords = [];
+      $("#logTempNow").textContent = "—";
+      $("#logCount").textContent = "—";
+      $("#logSpan").textContent = "—";
+      $("#logMeta").textContent = "正在读取板载日志…";
+      renderThermalLogTable();
+      drawThermalLogChart();
+    }
+    thermalLogLoading = true;
+    thermalLogLastFetch = Date.now();
+    try {
+      const response = await fetch(
+        `/api/thermal/log?minutes=${minutes}&points=${points}`,
+        { cache: "no-store" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      thermalLogRecords = Array.isArray(data.records) ? data.records : [];
+      thermalLogTableRecords = Array.isArray(data.recent)
+        ? data.recent : thermalLogRecords;
+      renderThermalLog(data);
+      drawThermalLogChart();
+    } catch (e) {
+      $("#logMeta").textContent = `读取日志失败：${e.message}`;
+    } finally {
+      thermalLogLoading = false;
+      if (thermalLogPending) {
+        thermalLogPending = false;
+        loadThermalLog(true);
+      }
+    }
+  }
+
   async function fetchState() {
     try {
       const response = await fetch("/api/state", { cache: "no-store" });
@@ -568,6 +836,7 @@
     localStorage.setItem("jlu-theme", theme);
     drawLampChart();
     drawHeatChart();
+    drawThermalLogChart();
   }
 
   buildLampBars();
@@ -586,6 +855,7 @@
   $("#refreshButton").addEventListener("click", () => {
     fetchState();
     fetchHistory();
+    if (currentView === "templog") loadThermalLog(true);
     toast("已刷新");
   });
 
@@ -624,10 +894,37 @@
   $("#pidForm").addEventListener("input", () => { pidDirty = true; });
   $("#applyPid").addEventListener("click", applyPid);
   $("#applyWifi").addEventListener("click", applyWifi);
+  $("#logLimit").addEventListener("change", () => {
+    const selected = $("#logLimit").selectedOptions[0];
+    $("#logRangeLabel").textContent = selected ? selected.textContent : "—";
+    loadThermalLog(true);
+  });
+  $("#logRefresh").addEventListener("click", () => loadThermalLog(true));
+  $("#logPause").addEventListener("click", () => {
+    thermalLogPaused = !thermalLogPaused;
+    $("#logPause").textContent = thermalLogPaused ? "继续刷新" : "暂停刷新";
+    if (!thermalLogPaused) loadThermalLog(true);
+  });
+  $("#logRecordToggle").addEventListener("click", async () => {
+    const next = !thermalLogRecording;
+    $("#logRecordToggle").disabled = true;
+    try {
+      const data = await postJson("/api/thermal/log", { enabled: next });
+      thermalLogRecording = Boolean(data.enabled);
+      updateThermalLogRecordingUI();
+      toast(next ? "温度日志已恢复记录" : "温度日志已停止记录");
+      if (next) loadThermalLog(true);
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      $("#logRecordToggle").disabled = false;
+    }
+  });
 
   window.addEventListener("resize", () => {
     drawLampChart();
     drawHeatChart();
+    drawThermalLogChart();
   });
 
   fetchState().then(fetchHistory);
@@ -635,6 +932,7 @@
   // 250 ms 轮询会把 CPU 占满并让 bit-bang SPI 丢帧，这里降到 1 s / 3 s。
   stateTimer = setInterval(fetchState, 1000);
   historyTimer = setInterval(fetchHistory, 3000);
+  thermalLogTimer = setInterval(() => loadThermalLog(false), 5000);
   // 设备 IP 常显在左侧栏底部：换热点/换网段时不用翻页或登 shell 就能看到
   fetchWifiMeta();
   wifiTimer = setInterval(fetchWifiMeta, 10000);

@@ -14,6 +14,7 @@ The web page is intentionally not the old preset/effect panel.  It shows:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import select
@@ -23,6 +24,7 @@ import sys
 import threading
 import time
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parents[1]
@@ -72,12 +74,178 @@ def available_port(preferred):
     raise RuntimeError("ports 80 and 8080 are both in use")
 
 
-def start_web(state_fn, history_fn, lamp, thermal, preferred):
+THERMAL_STATE_FIELDS = (
+    "setpoint_c", "margin_c", "ambient_c", "no_heat_junction_c",
+    "max_duty", "heat_gain_c_per_full_duty", "determined_at",
+    "warmup_hysteresis_c", "warmup_rearm", "integral_window_c",
+    "integral_slow_factor", "slope_window_s", "slope_lookahead_s",
+    "slope_deadband_c_per_s", "split_heat", "enabled",
+    "engineering_override",
+)
+THERMAL_ENGINEERING_FIELDS = ("kp", "ki", "kd", "hold_duty", "warmup_band_c")
+
+
+class LocalThermalLog:
+    """Append-only local temperature record with one-file rotation.
+
+    This deliberately does not use the web console, SSH or the host PC: the
+    MaixCAM2 keeps sampling and writing even when its network disappears.
+    """
+
+    def __init__(self, path: Path, max_bytes: int):
+        self.path = Path(path)
+        self.max_bytes = max(1024, int(max_bytes))
+        self._fh = None
+        self._lock = threading.Lock()
+        self.enabled = True
+        self._open()
+
+    def _open(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("a", encoding="utf-8", buffering=1)
+
+    def _rotate_if_needed(self):
+        if self._fh is None:
+            return
+        try:
+            size = os.fstat(self._fh.fileno()).st_size
+        except OSError:
+            size = 0
+        if size < self.max_bytes:
+            return
+        self._fh.close()
+        backup = self.path.with_name(self.path.name + ".1")
+        os.replace(self.path, backup)
+        self._open()
+
+    def write(self, line: str):
+        with self._lock:
+            if not self.enabled or self._fh is None:
+                return
+            try:
+                self._rotate_if_needed()
+                self._fh.write(line.rstrip("\n") + "\n")
+                self._fh.flush()
+            except (OSError, ValueError) as exc:
+                # Logging must never take down the heater control loop.
+                print(f"thermal log disabled: {exc}", flush=True)
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
+                self.enabled = False
+
+    def status(self):
+        return {"enabled": self.enabled, "path": str(self.path)}
+
+    def pause(self):
+        with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.write(
+                        "# stopped "
+                        f"{datetime.now().astimezone().isoformat(timespec='seconds')}"
+                        "\n")
+                    self._fh.flush()
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
+            self.enabled = False
+
+    def resume(self):
+        with self._lock:
+            if self.enabled and self._fh is not None:
+                return
+            self._open()
+            self.enabled = True
+            self._fh.write(
+                "# resumed "
+                f"{datetime.now().astimezone().isoformat(timespec='seconds')}"
+                "\n")
+            self._fh.flush()
+
+    def close(self):
+        with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
+            self.enabled = False
+
+
+def _atomic_write_json(path: Path, data: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def save_thermal_state(path: Path, snapshot: dict):
+    """Persist only operator configuration, never live temperature/PID terms."""
+    data = {key: snapshot[key] for key in THERMAL_STATE_FIELDS
+            if key in snapshot}
+    if snapshot.get("engineering_override"):
+        data.update({key: snapshot[key]
+                     for key in THERMAL_ENGINEERING_FIELDS
+                     if key in snapshot})
+    data["saved_at"] = datetime.now().astimezone().isoformat(
+        timespec="seconds")
+    _atomic_write_json(path, data)
+
+
+def restore_thermal_state(thermal, path: Path):
+    """Restore the last operator configuration, including enabled state."""
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        print(f"thermal state load failed: {exc}", flush=True)
+        return
+    if not isinstance(data, dict):
+        print("thermal state ignored: JSON object required", flush=True)
+        return
+    payload = {key: data[key] for key in THERMAL_STATE_FIELDS
+               if key in data}
+    if data.get("engineering_override"):
+        payload.update({key: data[key]
+                        for key in THERMAL_ENGINEERING_FIELDS
+                        if key in data})
+    try:
+        snapshot = thermal.configure(payload)
+    except (TypeError, ValueError) as exc:
+        print(f"thermal state restore failed: {exc}", flush=True)
+        return
+    print(
+        "thermal state restored: "
+        f"setpoint={snapshot['setpoint_c']}C "
+        f"enabled={snapshot['enabled']} "
+        f"max_duty={snapshot['max_duty']}",
+        flush=True,
+    )
+
+
+def start_web(state_fn, history_fn, lamp, thermal, preferred,
+              thermal_changed=None, thermal_log_path=None,
+              thermal_log_status=None, thermal_log_control=None):
     from werkzeug.serving import make_server
 
     port = available_port(preferred)
     app = create_console_app(
-        state_fn, history_fn, lamp, thermal, WEB_DIR, port, wifi_info)
+        state_fn, history_fn, lamp, thermal, WEB_DIR, port, wifi_info,
+        thermal_changed=thermal_changed,
+        thermal_log_path=thermal_log_path,
+        thermal_log_status=thermal_log_status,
+        thermal_log_control=thermal_log_control)
     server = make_server("0.0.0.0", port, app, threaded=True)
 
     def serve():
@@ -104,9 +272,19 @@ def main():
     parser.add_argument("--no-web", action="store_true")
     parser.add_argument("--temperature-source", choices=("auto", "sysfs", "reg"),
                         default="auto")
+    parser.add_argument(
+        "--thermal-log", default=str(TEST_DIR / "logs" / "thermal.log"),
+        help="local timestamped thermal log (empty disables it)")
+    parser.add_argument("--thermal-log-max-bytes", type=int,
+                        default=10 * 1024 * 1024)
+    parser.add_argument(
+        "--thermal-state", default=str(TEST_DIR / "config" / "thermal_state.json"),
+        help="persisted operator thermal configuration")
     args = parser.parse_args()
     if not 1.0 <= args.poll_hz <= 100.0:
         parser.error("--poll-hz must be 1..100")
+    if args.thermal_log_max_bytes < 1024:
+        parser.error("--thermal-log-max-bytes must be >= 1024")
     poll_period = 1.0 / args.poll_hz
 
     link = Stm32SpiLink(
@@ -115,6 +293,42 @@ def main():
     )
     controller = LampController(link, hold_seconds=args.hold)
     thermal = ThermalController(link)
+    thermal_state_path = Path(args.thermal_state)
+    thermal_log = None
+    if args.thermal_log:
+        try:
+            thermal_log = LocalThermalLog(
+                Path(args.thermal_log), args.thermal_log_max_bytes)
+            thermal_log.write(
+                "# MaixCAM2 local thermal log "
+                f"start={datetime.now().astimezone().isoformat(timespec='seconds')}")
+        except OSError as exc:
+            print(f"thermal log disabled: {exc}", flush=True)
+
+    thermal_state_lock = threading.Lock()
+
+    def persist_thermal(snapshot):
+        try:
+            with thermal_state_lock:
+                save_thermal_state(thermal_state_path, snapshot)
+        except OSError as exc:
+            print(f"thermal state save failed: {exc}", flush=True)
+
+    def thermal_log_status():
+        if thermal_log is None:
+            return {"enabled": False,
+                    "path": str(args.thermal_log) if args.thermal_log else ""}
+        return thermal_log.status()
+
+    def thermal_log_control(payload):
+        if thermal_log is None:
+            raise ValueError("thermal log unavailable")
+        enabled = bool(payload.get("enabled"))
+        if enabled:
+            thermal_log.resume()
+        else:
+            thermal_log.pause()
+        return thermal_log.status()
 
     lamp_history = deque(maxlen=240)       # 12 s at 20 Hz
     thermal_history_max = 300
@@ -181,7 +395,11 @@ def main():
     web_port = None
     if not args.no_web:
         web_server, web_port = start_web(
-            state_fn, history_fn, controller, thermal, args.web_port)
+            state_fn, history_fn, controller, thermal, args.web_port,
+            thermal_changed=persist_thermal,
+            thermal_log_path=Path(args.thermal_log) if args.thermal_log else None,
+            thermal_log_status=thermal_log_status,
+            thermal_log_control=thermal_log_control)
 
     stop = False
 
@@ -202,21 +420,43 @@ def main():
     temp_seq = 0
 
     try:
-        deadline = time.monotonic() + 10.0
-        while not stop and time.monotonic() < deadline:
-            status = link.transaction()
+        # Never make the web/voice service exit just because the STM32 link is
+        # late or a single SPI frame is corrupted.  Keep retrying locally; the
+        # last thermal state is restored as soon as the link becomes ACTIVE.
+        last_startup_notice = 0.0
+        while not stop:
+            try:
+                status = link.transaction()
+            except SpiTransactionError as exc:
+                now = time.monotonic()
+                if now - last_startup_notice >= 5.0:
+                    last_startup_notice = now
+                    print(f"startup transaction failed: {exc}", flush=True)
+                time.sleep(0.1)
+                continue
             controller.tick(status)
-            print(
-                f"startup link={status.link_state} "
-                f"faults=0x{status.fault_flags:04X}",
-                flush=True,
-            )
             if status.link_state == p.LINK_ACTIVE:
+                print(
+                    f"startup link={status.link_state} "
+                    f"faults=0x{status.fault_flags:04X}",
+                    flush=True,
+                )
                 break
-            time.sleep(0.05)
-        else:
-            raise RuntimeError("STM32 link did not become ACTIVE")
+            now = time.monotonic()
+            if now - last_startup_notice >= 5.0:
+                last_startup_notice = now
+                print(
+                    f"waiting for STM32 link: state={status.link_state} "
+                    f"faults=0x{status.fault_flags:04X}",
+                    flush=True,
+                )
+            time.sleep(0.1)
+        if stop:
+            return 0
 
+        # Resume the last operator configuration on boot/restart.  A persisted
+        # enabled=True keeps the local heater loop running without the PC.
+        restore_thermal_state(thermal, thermal_state_path)
         thermal.ensure_link_config()
         print(
             "ready "
@@ -311,16 +551,36 @@ def main():
 
             if now - last_log >= 2.0:
                 last_log = now
-                snap = controller.snapshot()
-                t = thermal.snapshot()
-                print(
-                    f"link={snap['link_state']} mode={snap['mode']} "
-                    f"active=0x{snap['active_mask']:X} "
-                    f"lamp={snap['brightness']}% "
-                    f"temp={t['temp_c']}C heater={t['duty']} "
-                    f"enabled={t['enabled']} faults=0x{snap['fault_flags']:04X}",
-                    flush=True,
-                )
+                # Pausing the recorder also suppresses the 2 s temperature
+                # status line, otherwise it would keep landing in web.log.
+                if thermal_log is not None and thermal_log.enabled:
+                    snap = controller.snapshot()
+                    t = thermal.snapshot()
+                    print(
+                        f"link={snap['link_state']} mode={snap['mode']} "
+                        f"active=0x{snap['active_mask']:X} "
+                        f"lamp={snap['brightness']}% "
+                        f"temp={t['temp_c']}C heater={t['duty']} "
+                        f"enabled={t['enabled']} faults=0x{snap['fault_flags']:04X}",
+                        flush=True,
+                    )
+                    temp_s = ("null" if t.get("temp_c") is None
+                              else f"{t['temp_c']:.3f}")
+                    thermal_log.write(
+                        f"{datetime.now().astimezone().isoformat(timespec='seconds')},"
+                        f"epoch={time.time():.3f},temp_c={temp_s},"
+                        f"setpoint_c={t.get('setpoint_c')},"
+                        f"upper_c={t.get('upper_c')},"
+                        f"lower_c={t.get('lower_c')},"
+                        f"duty={t.get('duty')},p={t.get('p')},"
+                        f"i={t.get('i')},d={t.get('d')},"
+                        f"enabled={t.get('enabled')},"
+                        f"overtemp={t.get('overtemp')},"
+                        f"temp_valid={t.get('temp_valid')},"
+                        f"temp_age_ms={t.get('temp_age_ms')},"
+                        f"link={snap['link_state']},"
+                        f"faults=0x{snap['fault_flags']:04X}"
+                    )
             time.sleep(0.02)
     finally:
         try:
@@ -335,6 +595,8 @@ def main():
             link.close()
             if web_server is not None:
                 web_server.shutdown()
+            if thermal_log is not None:
+                thermal_log.close()
             print("stopped", flush=True)
 
     return 0
